@@ -3,17 +3,10 @@
 //! Text chunking engine. Splits large text into tiles with token-aware boundaries,
 //! overlap for context preservation, and code-aware splitting.
 //!
-//! ## Why Rust
-//!
-//! Text splitting is CPU-bound string processing. Python's string slicing creates
-//! new objects on every operation. Rust's &str slicing is zero-copy.
-//!
-//! | Metric | Python (str.split) | Rust (&str.split) |
-//! |--------|--------------------|--------------------|
-//! | Split 1MB text | ~15ms | ~2ms |
-//! | Memory per chunk | ~200 bytes (str obj) | ~40 bytes (&str + Vec) |
-//!
-//! The zero-copy nature of Rust string slicing is the key advantage here.
+//! Every chunk is an exact slice of the input (`start_char` and `end_char` are
+//! byte offsets), no chunk is longer than the limit, and nothing is dropped.
+//! The limit is `max_tokens * chars_per_token` bytes, and at least 4 bytes so
+//! that any character fits. Token counts are estimates from the byte length.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -48,6 +41,26 @@ fn ceil_char_boundary(text: &str, index: usize) -> usize {
     idx
 }
 
+/// Byte ranges of fenced code blocks; an unclosed block runs to the end.
+fn fenced_blocks(text: &str) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut open = None;
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            match open.take() {
+                Some(start) => blocks.push((start, pos + line.len())),
+                None => open = Some(pos),
+            }
+        }
+        pos += line.len();
+    }
+    if let Some(start) = open {
+        blocks.push((start, text.len()));
+    }
+    blocks
+}
+
 /// A text chunk produced by splitting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chunk {
@@ -73,8 +86,8 @@ pub enum ChunkType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitConfig {
     pub max_tokens: usize,       // approximate token limit per chunk
-    pub overlap_tokens: usize,   // overlap between chunks
-    pub min_chunk_size: usize,   // minimum characters per chunk
+    pub overlap_tokens: usize,   // overlap between chunks, at most half the limit
+    pub min_chunk_size: usize,   // split_code joins pieces shorter than this
     pub respect_sentences: bool, // split at sentence boundaries
     pub respect_paragraphs: bool,
     pub respect_headings: bool,
@@ -119,97 +132,141 @@ impl TileSplit {
         Self { config }
     }
 
+    fn chars_per_token(&self) -> f64 {
+        let c = self.config.chars_per_token;
+        if c > 0.0 && c.is_finite() {
+            c
+        } else {
+            4.0
+        }
+    }
+
+    /// Longest chunk in bytes.
+    fn max_bytes(&self) -> usize {
+        ((self.config.max_tokens as f64 * self.chars_per_token()) as usize).max(4)
+    }
+
+    fn chunk(&self, text: &str, start: usize, end: usize) -> Chunk {
+        let slice = &text[start..end];
+        Chunk {
+            text: slice.to_string(),
+            start_char: start,
+            end_char: end,
+            token_estimate: Self::estimate_tokens(slice, self.chars_per_token()),
+            chunk_type: self.detect_type(slice),
+            metadata: HashMap::new(),
+        }
+    }
+
+    /// Where to end a chunk that may reach `limit` and must pass `done`.
+    fn cut(&self, text: &str, done: usize, limit: usize, blocks: &[(usize, usize)]) -> usize {
+        // A code block that fits in a chunk of its own is not broken.
+        let max = self.max_bytes();
+        let holding = blocks.partition_point(|&(start, _)| start < limit);
+        if let Some(&(start, end)) = blocks[..holding].last() {
+            if end > limit && start > done && end - start <= max {
+                return start;
+            }
+        }
+        let bytes = text.as_bytes();
+        let c = &self.config;
+        let mut best = (0, limit);
+        for at in done + (limit - done) / 2 + 1..=limit {
+            if !text.is_char_boundary(at) {
+                continue;
+            }
+            let before = &bytes[..at];
+            let line = before.ends_with(b"\n");
+            let mut rank = if c.respect_headings && line && bytes.get(at) == Some(&b'#') {
+                5
+            } else if c.respect_paragraphs
+                && (before.ends_with(b"\n\n") || before.ends_with(b"\n\r\n"))
+            {
+                4
+            } else if line {
+                3
+            } else if c.respect_sentences
+                && [b". ", b"! ", b"? "].iter().any(|e| before.ends_with(*e))
+            {
+                2
+            } else if before.ends_with(b" ") {
+                1
+            } else {
+                0
+            };
+            // Cuts inside a code block come after all others.
+            let inside = blocks.partition_point(|&(start, _)| start < at);
+            if blocks[..inside].last().is_none_or(|&(_, end)| at >= end) {
+                rank += 6;
+            }
+            if rank >= best.0 {
+                best = (rank, at);
+            }
+        }
+        best.1
+    }
+
+    /// Append chunks covering `text[from..to]`, with overlap.
+    fn split_range(
+        &self,
+        text: &str,
+        from: usize,
+        to: usize,
+        blocks: &[(usize, usize)],
+        chunks: &mut Vec<Chunk>,
+    ) {
+        let max = self.max_bytes();
+        let overlap =
+            ((self.config.overlap_tokens as f64 * self.chars_per_token()) as usize).min(max / 2);
+        let (mut start, mut done) = (from, from);
+        while done < to {
+            let mut limit = floor_char_boundary(text, start.saturating_add(max));
+            if limit <= done {
+                // No room left after the overlap for the next character.
+                start = done;
+                limit = floor_char_boundary(text, start.saturating_add(max));
+            }
+            let end = if to <= limit {
+                to
+            } else {
+                self.cut(text, done, limit, blocks)
+            };
+            chunks.push(self.chunk(text, start, end));
+            done = end;
+            start = ceil_char_boundary(text, end.saturating_sub(overlap).max(start));
+        }
+    }
+
+    fn blocks(&self, text: &str) -> Vec<(usize, usize)> {
+        if self.config.code_aware {
+            fenced_blocks(text)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Split text into chunks.
     pub fn split(&self, text: &str) -> Vec<Chunk> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-
-        let max_chars = (self.config.max_tokens as f64 * self.config.chars_per_token) as usize;
-        let overlap_chars =
-            (self.config.overlap_tokens as f64 * self.config.chars_per_token) as usize;
-
-        if text.len() <= max_chars {
-            return vec![Chunk {
-                text: text.to_string(),
-                start_char: 0,
-                end_char: text.len(),
-                token_estimate: Self::estimate_tokens(text, self.config.chars_per_token),
-                chunk_type: self.detect_type(text),
-                metadata: HashMap::new(),
-            }];
-        }
-
-        // Strategy: split at boundaries, then apply overlap
-        let segments = self.find_segments(text);
         let mut chunks = Vec::new();
-        let mut buffer = String::new();
-        let mut buffer_start = 0;
-        let mut buffer_tokens = 0;
-
-        for segment in &segments {
-            let seg_tokens = Self::estimate_tokens(segment, self.config.chars_per_token);
-
-            if buffer_tokens + seg_tokens > self.config.max_tokens && !buffer.is_empty() {
-                // Flush buffer as a chunk
-                let chunk_text = buffer.trim().to_string();
-                if chunk_text.len() >= self.config.min_chunk_size {
-                    chunks.push(Chunk {
-                        text: chunk_text.clone(),
-                        start_char: buffer_start,
-                        end_char: (buffer_start + buffer.len()).min(text.len()),
-                        token_estimate: buffer_tokens,
-                        chunk_type: self.detect_type(&chunk_text),
-                        metadata: HashMap::new(),
-                    });
-                }
-                // Start new buffer with overlap
-                let overlap_start =
-                    floor_char_boundary(&buffer, buffer.len().saturating_sub(overlap_chars));
-                buffer = buffer[overlap_start..].to_string();
-                buffer_start += overlap_start;
-                buffer_tokens = Self::estimate_tokens(&buffer, self.config.chars_per_token);
-            }
-
-            buffer.push_str(segment);
-            buffer.push('\n');
-            buffer_tokens += seg_tokens;
-        }
-
-        // Flush remaining buffer
-        let chunk_text = buffer.trim().to_string();
-        if chunk_text.len() >= self.config.min_chunk_size {
-            chunks.push(Chunk {
-                text: chunk_text.clone(),
-                start_char: buffer_start,
-                end_char: (buffer_start + buffer.len()).min(text.len()),
-                token_estimate: buffer_tokens,
-                chunk_type: self.detect_type(&chunk_text),
-                metadata: HashMap::new(),
-            });
-        }
-
+        self.split_range(text, 0, text.len(), &self.blocks(text), &mut chunks);
         chunks
     }
 
-    /// Split into at most `n` chunks of roughly equal size.
+    /// Split into `n` parts of roughly equal size, without overlap.
     ///
     /// Cut points are snapped to UTF-8 character boundaries and, when
     /// `respect_sentences` is enabled, are pulled back onto the closest
-    /// sentence boundary that is not past the target position. Empty chunks
-    /// are never emitted, so a short input yields fewer than `n` chunks.
+    /// sentence boundary that is not past the target position. A short input
+    /// yields fewer than `n` chunks. A part longer than the limit is split
+    /// again, so there can be more than `n`.
     pub fn split_n(&self, text: &str, n: usize) -> Vec<Chunk> {
-        if text.is_empty() {
-            return Vec::new();
-        }
         if n <= 1 {
             return self.split(text);
         }
-
-        let chunk_size = text.len() / n;
+        let blocks = self.blocks(text);
+        let chunk_size = (text.len() / n).max(1);
         let mut chunks = Vec::new();
         let mut pos = 0usize;
-
         for i in 0..n {
             if pos >= text.len() {
                 break;
@@ -217,22 +274,24 @@ impl TileSplit {
             let end = if i == n - 1 {
                 text.len()
             } else {
-                let target =
-                    ceil_char_boundary(text, (pos + chunk_size).max(pos + 1)).min(text.len());
+                let target = ceil_char_boundary(text, pos + chunk_size);
                 match self.last_sentence_end(text, pos, target) {
                     Some(candidate) if candidate > pos => candidate,
                     _ => target,
                 }
             };
-            let chunk_text = text[pos..end].trim().to_string();
-            chunks.push(Chunk {
-                text: chunk_text.clone(),
-                start_char: pos,
-                end_char: end,
-                token_estimate: Self::estimate_tokens(&chunk_text, self.config.chars_per_token),
-                chunk_type: self.detect_type(&chunk_text),
-                metadata: HashMap::new(),
-            });
+            if end - pos <= self.max_bytes() {
+                chunks.push(self.chunk(text, pos, end));
+            } else {
+                let mut part = Vec::new();
+                self.split_range(text, pos, end, &blocks, &mut part);
+                // keep the parts free of overlap
+                let mut done = pos;
+                for c in part {
+                    chunks.push(self.chunk(text, done, c.end_char));
+                    done = c.end_char;
+                }
+            }
             pos = end;
         }
         chunks
@@ -256,24 +315,23 @@ impl TileSplit {
         }
     }
 
-    /// Split with a custom delimiter.
+    /// Split with a custom delimiter. The delimiters and empty parts are left
+    /// out; a part longer than the limit is split further.
     pub fn split_by(&self, text: &str, delimiter: &str) -> Vec<Chunk> {
+        if delimiter.is_empty() {
+            return self.split(text);
+        }
+        let blocks = self.blocks(text);
         let mut chunks = Vec::new();
         let mut pos = 0;
         for part in text.split(delimiter) {
-            let trimmed = part.trim();
-            if trimmed.len() >= self.config.min_chunk_size {
-                let end = pos + part.len();
-                chunks.push(Chunk {
-                    text: trimmed.to_string(),
-                    start_char: pos,
-                    end_char: end,
-                    token_estimate: Self::estimate_tokens(trimmed, self.config.chars_per_token),
-                    chunk_type: self.detect_type(trimmed),
-                    metadata: HashMap::from([("delimiter".into(), delimiter.to_string())]),
-                });
-            }
+            self.split_range(text, pos, pos + part.len(), &blocks, &mut chunks);
             pos += part.len() + delimiter.len();
+        }
+        for chunk in &mut chunks {
+            chunk
+                .metadata
+                .insert("delimiter".into(), delimiter.to_string());
         }
         chunks
     }
@@ -282,12 +340,12 @@ impl TileSplit {
     ///
     /// Brace depth is tracked outside of string literals, line comments and
     /// block comments, so braces that appear inside them never corrupt the
-    /// block boundaries.
+    /// block boundaries. Pieces shorter than `min_chunk_size` are joined to
+    /// their neighbours.
     pub fn split_code(&self, code: &str) -> Vec<Chunk> {
-        let mut chunks = Vec::new();
-        let mut pos = 0usize;
+        // Ends of top-level lines and blocks
+        let mut cuts = Vec::new();
         let mut brace_depth: usize = 0;
-        let mut block_start = 0usize;
         let mut state = ScanState::Normal;
 
         let chars: Vec<(usize, char)> = code.char_indices().collect();
@@ -299,7 +357,9 @@ impl TileSplit {
                 ScanState::LineComment => {
                     if c == '\n' {
                         state = ScanState::Normal;
-                        self.push_code_line(code, &mut chunks, &mut pos, i);
+                        if brace_depth == 0 {
+                            cuts.push(i + 1);
+                        }
                     }
                     idx += 1;
                     continue;
@@ -309,9 +369,6 @@ impl TileSplit {
                         idx += 2;
                         state = ScanState::Normal;
                         continue;
-                    }
-                    if c == '\n' {
-                        self.push_code_line(code, &mut chunks, &mut pos, i);
                     }
                     idx += 1;
                     continue;
@@ -361,36 +418,19 @@ impl TileSplit {
                     }
                 }
                 '{' => {
-                    if brace_depth == 0 {
-                        block_start = pos;
-                    }
                     brace_depth += 1;
                     idx += 1;
                 }
                 '}' => {
                     brace_depth = brace_depth.saturating_sub(1);
-                    if brace_depth == 0 && i > block_start {
-                        let block = code[block_start..=i].trim().to_string();
-                        if block.len() >= self.config.min_chunk_size {
-                            chunks.push(Chunk {
-                                text: block.clone(),
-                                start_char: block_start,
-                                end_char: i + 1,
-                                token_estimate: Self::estimate_tokens(
-                                    &block,
-                                    self.config.chars_per_token,
-                                ),
-                                chunk_type: ChunkType::Code,
-                                metadata: HashMap::new(),
-                            });
-                        }
-                        pos = i + 1;
+                    if brace_depth == 0 {
+                        cuts.push(i + 1);
                     }
                     idx += 1;
                 }
                 '\n' => {
                     if brace_depth == 0 {
-                        self.push_code_line(code, &mut chunks, &mut pos, i);
+                        cuts.push(i + 1);
                     }
                     idx += 1;
                 }
@@ -399,118 +439,36 @@ impl TileSplit {
                 }
             }
         }
+        cuts.push(code.len());
 
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        for end in cuts {
+            let slice = &code[start..end];
+            if slice.trim().len() >= self.config.min_chunk_size.max(1) {
+                pieces.push((start, end));
+                start = end;
+            }
+        }
+        if start < code.len() {
+            match pieces.last_mut() {
+                Some(last) if code.len() - last.0 <= self.max_bytes() => last.1 = code.len(),
+                _ => pieces.push((start, code.len())),
+            }
+        }
+        let mut chunks = Vec::new();
+        for (start, end) in pieces {
+            let mut part = Vec::new();
+            self.split_range(code, start, end, &[], &mut part);
+            let mut done = start;
+            for c in part {
+                let mut chunk = self.chunk(code, done, c.end_char);
+                chunk.chunk_type = ChunkType::Code;
+                done = c.end_char;
+                chunks.push(chunk);
+            }
+        }
         chunks
-    }
-
-    /// Emit the top-level line `code[pos..line_end]` as a code chunk.
-    fn push_code_line(
-        &self,
-        code: &str,
-        chunks: &mut Vec<Chunk>,
-        pos: &mut usize,
-        line_end: usize,
-    ) {
-        let line = code[*pos..line_end].trim();
-        if line.len() >= self.config.min_chunk_size {
-            chunks.push(Chunk {
-                text: line.to_string(),
-                start_char: *pos,
-                end_char: line_end,
-                token_estimate: Self::estimate_tokens(line, self.config.chars_per_token),
-                chunk_type: ChunkType::Code,
-                metadata: HashMap::new(),
-            });
-        }
-        *pos = line_end + 1;
-    }
-
-    fn find_segments(&self, text: &str) -> Vec<String> {
-        let mut segments = Vec::new();
-
-        if self.config.code_aware {
-            // Split at code block boundaries (```)
-            let mut in_code = false;
-            let mut code_buf = String::new();
-            let mut text_buf = String::new();
-
-            for line in text.lines() {
-                if line.trim().starts_with("```") {
-                    if in_code {
-                        code_buf.push_str(line);
-                        code_buf.push('\n');
-                        segments.push(code_buf.clone());
-                        code_buf.clear();
-                        in_code = false;
-                    } else {
-                        if !text_buf.is_empty() {
-                            // Split text_buf at paragraph/sentence boundaries
-                            segments.extend(self.split_text_segments(&text_buf));
-                            text_buf.clear();
-                        }
-                        code_buf.push_str(line);
-                        code_buf.push('\n');
-                        in_code = true;
-                    }
-                } else if in_code {
-                    code_buf.push_str(line);
-                    code_buf.push('\n');
-                } else {
-                    text_buf.push_str(line);
-                    text_buf.push('\n');
-                }
-            }
-            if !text_buf.is_empty() {
-                segments.extend(self.split_text_segments(&text_buf));
-            }
-            if !code_buf.is_empty() {
-                segments.push(code_buf);
-            }
-        } else {
-            segments.extend(self.split_text_segments(text));
-        }
-
-        if segments.is_empty() {
-            segments.push(text.to_string());
-        }
-        segments
-    }
-
-    fn split_text_segments(&self, text: &str) -> Vec<String> {
-        if self.config.respect_headings {
-            let mut segments = Vec::new();
-            let mut current = String::new();
-            for line in text.lines() {
-                if line.starts_with('#') && !current.is_empty() {
-                    segments.push(current.trim().to_string());
-                    current.clear();
-                }
-                current.push_str(line);
-                current.push('\n');
-            }
-            if !current.is_empty() {
-                segments.push(current.trim().to_string());
-            }
-            return segments;
-        }
-
-        if self.config.respect_paragraphs {
-            return text
-                .split("\n\n")
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .collect();
-        }
-
-        if self.config.respect_sentences {
-            return text
-                .split_inclusive(". ")
-                .filter(|s| s.trim().len() >= 10)
-                .map(|s| s.to_string())
-                .collect();
-        }
-
-        vec![text.to_string()]
     }
 
     fn detect_type(&self, text: &str) -> ChunkType {
@@ -546,7 +504,7 @@ impl TileSplit {
 
     /// Compute stats about a split result.
     pub fn stats(&self, text: &str, chunks: &[Chunk]) -> SplitStats {
-        let input_tokens = Self::estimate_tokens(text, self.config.chars_per_token);
+        let input_tokens = Self::estimate_tokens(text, self.chars_per_token());
         let chunk_tokens: Vec<usize> = chunks.iter().map(|c| c.token_estimate).collect();
         let chunk_chars: Vec<usize> = chunks.iter().map(|c| c.text.len()).collect();
         SplitStats {
@@ -671,7 +629,9 @@ mod tests {
         let text = "alpha bravo\n\ncharlie delta\n\necho foxtrot\n\ngolf hotel";
         let chunks = splitter.split(text);
         assert!(chunks.len() >= 2);
-        assert!(chunks[1].text.starts_with(&chunks[0].text));
+        // The old test asked for all of chunk 0 inside chunk 1, over the limit.
+        assert!(chunks.iter().all(|c| c.text.len() <= 10));
+        assert!(chunks[1].start_char < chunks[0].end_char);
     }
 
     #[test]
@@ -721,7 +681,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         for chunk in &chunks[..2] {
             assert!(
-                chunk.text.ends_with('.'),
+                chunk.text.trim_end().ends_with('.'),
                 "chunk should end on a sentence boundary: {:?}",
                 chunk.text
             );
@@ -786,5 +746,87 @@ mod tests {
         assert_eq!(stats.chunks, 0);
         assert_eq!(stats.max_chunk_chars, 0);
         assert_eq!(stats.min_chunk_chars, 0);
+    }
+}
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+
+    /// Chunks cover `text` in order, each is the slice it says it is and is
+    /// within the limit, and dropping the overlaps gives the text back.
+    fn check(text: &str, chunks: &[Chunk], limit: usize) {
+        let mut rebuilt = String::new();
+        for c in chunks {
+            assert!(c.text.len() <= limit, "{} > {limit}", c.text.len());
+            assert_eq!(c.text, &text[c.start_char..c.end_char]);
+            assert!(c.start_char <= rebuilt.len() && c.end_char > rebuilt.len());
+            rebuilt.push_str(&text[rebuilt.len()..c.end_char]);
+        }
+        assert_eq!(rebuilt, text);
+    }
+
+    #[test]
+    fn random_text_and_settings() {
+        let parts = [
+            "a", "word ", "é", "€", "😀", ". ", "\n", "\n\n", "# H", "```", "{", "}", "'", "\"",
+            "//", "/*", "*/", "\r\n", " ",
+        ];
+        let mut seed = 3u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            let text: String = (0..next(120)).map(|_| parts[next(parts.len())]).collect();
+            let config = SplitConfig {
+                max_tokens: next(30),
+                overlap_tokens: next(40),
+                min_chunk_size: next(30),
+                respect_sentences: next(2) == 0,
+                respect_paragraphs: next(2) == 0,
+                respect_headings: next(2) == 0,
+                code_aware: next(2) == 0,
+                chars_per_token: [0.0, 1.0, 2.5, 4.0, f64::NAN][next(5)],
+            };
+            let cpt = if config.chars_per_token > 0.0 {
+                config.chars_per_token
+            } else {
+                4.0
+            };
+            let limit = ((config.max_tokens as f64 * cpt) as usize).max(4);
+            let t = TileSplit::new(config);
+            check(&text, &t.split(&text), limit);
+            check(&text, &t.split_code(&text), limit);
+            check(&text, &t.split_n(&text, next(8)), limit);
+        }
+    }
+
+    #[test]
+    fn prose_without_headings_is_split() {
+        let text = "This is one sentence. ".repeat(477);
+        let chunks = TileSplit::new(SplitConfig::default()).split(&text);
+        assert!(chunks.len() >= 11);
+        check(&text, &chunks, 1024);
+        assert!(chunks[..chunks.len() - 1]
+            .iter()
+            .all(|c| c.text.ends_with(". ")));
+    }
+
+    #[test]
+    fn a_code_block_that_fits_is_kept_whole() {
+        let block = "```\nlet a = 1;\n\nlet b = 2;\n```\n";
+        let text = format!("{}\n{block}tail", "Some words here. ".repeat(5));
+        let t = TileSplit::new(SplitConfig {
+            max_tokens: 100,
+            chars_per_token: 1.0,
+            overlap_tokens: 0,
+            ..Default::default()
+        });
+        assert!(t.split(&text).iter().any(|c| c.text.contains(block)));
     }
 }
