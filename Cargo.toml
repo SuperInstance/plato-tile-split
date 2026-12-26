@@ -1,9 +1,11 @@
 [package]
 name = "plato-tile-split"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Text chunking engine — token-aware splitting, overlap, code-aware, semantic boundary detection"
 license = "MIT"
+repository = "https://github.com/SuperInstance/plato-tile-split"
+exclude = [".github/", "src/plato_tile_split/", "tests/", "conftest.py", "pyproject.toml", "target/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
