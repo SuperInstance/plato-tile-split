@@ -1,12 +1,18 @@
 //! # plato-tile-split
 //!
-//! Text chunking engine. Splits large text into tiles with token-aware boundaries,
-//! overlap for context preservation, and code-aware splitting.
+//! Text chunking: splits a `&str` into byte-bounded chunks that prefer
+//! heading, paragraph, line, sentence, and word boundaries, with optional
+//! overlap, fenced-code-block awareness, and brace-depth splitting of
+//! source code.
 //!
 //! Every chunk is an exact slice of the input (`start_char` and `end_char` are
 //! byte offsets), no chunk is longer than the limit, and nothing is dropped.
 //! The limit is `max_tokens * chars_per_token` bytes, and at least 4 bytes so
 //! that any character fits. Token counts are estimates from the byte length.
+//!
+//! The README below is the crate's textbook chapter; its examples run as
+//! doctests.
+#![warn(missing_docs)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -61,38 +67,82 @@ fn fenced_blocks(text: &str) -> Vec<(usize, usize)> {
     blocks
 }
 
-/// A text chunk produced by splitting.
+/// A text chunk produced by splitting: an owned copy of
+/// `input[start_char..end_char]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chunk {
+    /// The chunk text, an exact (untrimmed) slice of the input.
     pub text: String,
+    /// Start offset in the input, in **bytes** (despite the name).
     pub start_char: usize,
+    /// End offset (exclusive) in the input, in **bytes**.
     pub end_char: usize,
+    /// `ceil(text.len() / chars_per_token)` — an estimate from the byte
+    /// length, not a tokenizer count.
     pub token_estimate: usize,
+    /// Heuristic content label (see [`ChunkType`]); `split_code` always
+    /// sets [`ChunkType::Code`].
     pub chunk_type: ChunkType,
+    /// Free-form metadata. Only [`TileSplit::split_by`] fills it (key
+    /// `"delimiter"`); every other method leaves it empty.
     pub metadata: HashMap<String, String>,
 }
 
+/// Heuristic content label of a chunk, decided from its trimmed text by
+/// the first rule that matches, in this order:
+///
+/// 1. `Code` — starts with three backticks, or contains `fn `, `def `,
+///    `function `, or `class ` anywhere (so prose mentioning "the class "
+///    is labelled `Code`);
+/// 2. `Heading` — starts with `#`;
+/// 3. `List` — non-empty, and every line starts with `- `, `* `, or `• `;
+/// 4. `Table` — at least 2 lines contain `|`;
+/// 5. `Paragraph` — at most 2 lines;
+/// 6. `Text` — everything else, including whitespace-only chunks.
+///
+/// A keyword/prefix heuristic, not a Markdown or language parser.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ChunkType {
+    /// Fallback: more than 2 lines, no other rule matched; or blank.
     Text,
+    /// Fenced code or a code keyword was seen.
     Code,
+    /// Starts with `#`.
     Heading,
+    /// Every line is a bullet item.
     List,
+    /// Two or more lines with `|`.
     Table,
+    /// One or two lines.
     Paragraph,
 }
 
-/// Split configuration.
+/// Split configuration. The byte limit per chunk is
+/// `max(4, floor(max_tokens · chars_per_token))`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitConfig {
-    pub max_tokens: usize,       // approximate token limit per chunk
-    pub overlap_tokens: usize,   // overlap between chunks, at most half the limit
-    pub min_chunk_size: usize,   // split_code joins pieces shorter than this
-    pub respect_sentences: bool, // split at sentence boundaries
+    /// Approximate token limit per chunk (default 256).
+    pub max_tokens: usize,
+    /// Overlap between consecutive chunks of `split`, in tokens; capped at
+    /// half the byte limit (default 32). `split_n` and `split_code` never
+    /// overlap.
+    pub overlap_tokens: usize,
+    /// `split_code` only: top-level pieces whose trimmed text is shorter
+    /// than this many bytes are joined to the next piece (default 50).
+    pub min_chunk_size: usize,
+    /// Prefer cutting after `. `, `! `, `? ` (default true).
+    pub respect_sentences: bool,
+    /// Prefer cutting at blank lines (default true).
     pub respect_paragraphs: bool,
+    /// Prefer cutting before a line starting with `#` (default true).
     pub respect_headings: bool,
-    pub code_aware: bool,     // don't split inside code blocks
-    pub chars_per_token: f64, // rough estimate
+    /// Treat fenced (three-backtick) blocks as units: a block that fits the
+    /// limit is not broken; a longer one is cut, as a last resort, inside
+    /// (default true).
+    pub code_aware: bool,
+    /// Bytes per token (default 4.0). A value that is not positive and
+    /// finite is replaced by 4.0.
+    pub chars_per_token: f64,
 }
 
 impl Default for SplitConfig {
@@ -110,24 +160,33 @@ impl Default for SplitConfig {
     }
 }
 
-/// Split statistics.
+/// Split statistics. All "chars" quantities are byte counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitStats {
+    /// Input length in bytes.
     pub input_chars: usize,
+    /// `ceil(input bytes / chars_per_token)`.
     pub input_tokens_est: usize,
+    /// Number of chunks.
     pub chunks: usize,
+    /// Mean `token_estimate` (0.0 for no chunks).
     pub avg_chunk_tokens: f64,
+    /// Mean chunk length in bytes (0.0 for no chunks).
     pub avg_chunk_chars: f64,
+    /// Longest chunk in bytes (0 for no chunks).
     pub max_chunk_chars: usize,
+    /// Shortest chunk in bytes (0 for no chunks).
     pub min_chunk_chars: usize,
 }
 
-/// The chunking engine.
+/// The chunking engine: a [`SplitConfig`] plus the splitting methods.
 pub struct TileSplit {
     config: SplitConfig,
 }
 
 impl TileSplit {
+    /// Create a splitter. Never fails; out-of-range `chars_per_token` is
+    /// replaced by 4.0 at use.
     pub fn new(config: SplitConfig) -> Self {
         Self { config }
     }
@@ -245,7 +304,18 @@ impl TileSplit {
         }
     }
 
-    /// Split text into chunks.
+    /// Split text into chunks of at most the byte limit.
+    ///
+    /// Chunks are consecutive slices; with `overlap_tokens > 0` each chunk
+    /// after the first starts up to `overlap` bytes before the previous one
+    /// ended. Each cut is placed in the second half of the available room,
+    /// at the best-ranked position: outside a fenced block first, then
+    /// before a `#` line, after a blank line, after a newline, after a
+    /// sentence end, after a space, anywhere (latest position wins ties).
+    /// Exception: if the cut would fall inside a fenced block that starts
+    /// after the previous cut and fits the limit on its own, the chunk ends
+    /// at the block's start instead (possibly in the first half).
+    /// Empty input gives no chunks. Never panics.
     pub fn split(&self, text: &str) -> Vec<Chunk> {
         let mut chunks = Vec::new();
         self.split_range(text, 0, text.len(), &self.blocks(text), &mut chunks);
@@ -254,6 +324,8 @@ impl TileSplit {
 
     /// Split into `n` parts of roughly equal size, without overlap.
     ///
+    /// `n ≤ 1` behaves exactly like [`split`](Self::split) (including its
+    /// overlap).
     /// Cut points are snapped to UTF-8 character boundaries and, when
     /// `respect_sentences` is enabled, are pulled back onto the closest
     /// sentence boundary that is not past the target position. A short input
@@ -336,12 +408,19 @@ impl TileSplit {
         chunks
     }
 
-    /// Split code into logical blocks (functions, classes).
+    /// Split code into logical blocks (functions, classes): cut after each
+    /// newline and each closing brace at brace depth 0, then join pieces
+    /// shorter than `min_chunk_size`, then split any piece over the limit.
+    /// No overlap; every chunk is labelled [`ChunkType::Code`].
     ///
     /// Brace depth is tracked outside of string literals, line comments and
     /// block comments, so braces that appear inside them never corrupt the
     /// block boundaries. Pieces shorter than `min_chunk_size` are joined to
-    /// their neighbours.
+    /// their neighbours. Heuristic lexing: `#` starts a line comment (so a
+    /// Rust `#[attr]` line is skipped, harmlessly), `'` opens a literal only
+    /// when closed within two characters (lifetimes are safe), and
+    /// raw strings, Python triple quotes, and nested block comments are not
+    /// understood.
     pub fn split_code(&self, code: &str) -> Vec<Chunk> {
         // Ends of top-level lines and blocks
         let mut cuts = Vec::new();
@@ -473,6 +552,11 @@ impl TileSplit {
 
     fn detect_type(&self, text: &str) -> ChunkType {
         let trimmed = text.trim();
+        if trimmed.is_empty() {
+            // `lines().all(..)` is vacuously true on empty text; blank
+            // chunks used to be labelled `List`.
+            return ChunkType::Text;
+        }
         if trimmed.starts_with("```")
             || trimmed.contains("fn ")
             || trimmed.contains("def ")
@@ -502,7 +586,8 @@ impl TileSplit {
         (text.len() as f64 / chars_per_token).ceil() as usize
     }
 
-    /// Compute stats about a split result.
+    /// Compute stats about a split result (`text` is the input that was
+    /// split; only its length is used). Never panics.
     pub fn stats(&self, text: &str, chunks: &[Chunk]) -> SplitStats {
         let input_tokens = Self::estimate_tokens(text, self.chars_per_token());
         let chunk_tokens: Vec<usize> = chunks.iter().map(|c| c.token_estimate).collect();

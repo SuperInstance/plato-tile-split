@@ -1,50 +1,51 @@
 # Architecture: plato-tile-split
 
-## Language Choice: Rust
+The Rust crate (`src/lib.rs`) is a single module. The Python package in
+`src/plato_tile_split/` is a separate, independent splitter and is not
+described here.
 
-### Why Rust
-
-Text chunking is CPU-bound string processing. The key advantage:
-Rust's `&str` slicing is **zero-copy** — no new allocations for substrings.
-
-| Metric | Python (str.split) | Rust (&str.split) |
-|--------|--------------------|--------------------|
-| Split 1MB text | ~15ms | ~2ms |
-| Memory per chunk | ~200 bytes (str obj) | ~40 bytes (String) |
-| Code block parsing | regex + loops | char-by-char state machine |
-
-### Why not tiktoken
-
-tiktoken is the gold standard for tokenization (OpenAI's tokenizer).
-But it's a Python C extension with complex build requirements.
-Our `chars_per_token` estimate (4.0) is accurate enough for chunking purposes.
-For exact token counts, we'd add tiktoken as an optional dependency.
-
-### Why not langchain text_splitter
-
-langchain's RecursiveCharacterTextSplitter is good but:
-- Python-only (no WASM, no FFI)
-- Creates many intermediate string objects
-- No code-aware splitting
-
-Our implementation adds: code block awareness, brace-depth tracking for
-function/class splitting, and heading/paragraph boundary detection.
-
-### Architecture
+## Data flow
 
 ```
-Input text → code_aware? → separate code/text blocks
-                ↓
-           Text blocks → split at headings/paragraphs/sentences
-                ↓
-           Buffer segments → flush at max_tokens → apply overlap
-                ↓
-           Vec<Chunk> { text, start, end, token_estimate, type }
+&str ──► fenced_blocks()            byte ranges of ``` blocks (if code_aware)
+     ──► split_range(from, to)      loop: room = [start, start + limit]
+            └─► cut(done, limit)     rank candidate cut points in the
+                                     second half of the room; keep a
+                                     fitting fenced block whole
+     ──► Vec<Chunk>                 owned copies of input slices + byte offsets
 ```
 
-### Splitting Strategies
+`split_n` picks `n` roughly equal targets (pulled back to the last `. `)
+and runs `split_range` only on parts that exceed the limit.
+`split_by` runs `split_range` on each delimiter-separated part.
+`split_code` first cuts at depth-0 newlines and closing braces (a small
+lexer skips strings and comments), joins short pieces, then runs
+`split_range` with no fenced blocks.
 
-1. **Boundary-aware**: Prefer splitting at natural boundaries (`. `, `\n\n`, `# `)
-2. **Code-aware**: Never split inside ``` code blocks
-3. **Overlap**: Preserve N tokens of context between chunks
-4. **Code splitting**: Brace-depth tracking for function/class boundaries
+## Cut ranking
+
+Candidates are UTF-8 boundaries in the second half of the available
+room. Rank, highest first: +6 if outside every fenced block; then 5
+before a `#` line, 4 after a blank line, 3 after a newline, 2 after
+`. `/`! `/`? `, 1 after a space, 0 anywhere. The latest position wins
+ties. A fenced block is therefore split only when it is longer than the
+limit by itself.
+
+## Invariants (pinned in `src/lib.rs` property tests and
+`tests/textbook_invariants.rs`)
+
+- Every chunk equals `input[start_char..end_char]` (byte offsets).
+- Every chunk is at most `max(4, floor(max_tokens · chars_per_token))`
+  bytes.
+- Chunks are in order and cover the input; with no overlap they
+  concatenate to the input exactly.
+
+## Non-goals
+
+- No tokenizer: token counts are `ceil(bytes / chars_per_token)`. For
+  exact counts, tokenize the chunks with the tokenizer of the target
+  model.
+- No Markdown or language parser: chunk types and code splitting are
+  heuristics.
+- No performance claims are made; no benchmark exists in this
+  repository.
